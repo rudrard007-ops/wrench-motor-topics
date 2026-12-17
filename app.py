@@ -1,10 +1,11 @@
 import streamlit as st
 import requests
 import pandas as pd
+import re
 from datetime import datetime, timedelta, timezone
 
 st.set_page_config(page_title="Wrench Motor - Viral Topic Finder", layout="wide")
-st.title("Wrench Motor: 2027/2028 Concept & Luxury SUV/Truck Finder")
+st.title("Wrench Motor: USA 2027/2028 SUV & Truck Finder")
 
 # Sidebar filters
 st.sidebar.header("Settings")
@@ -27,7 +28,6 @@ max_subs = st.sidebar.number_input("Max Subscribers", min_value=500, max_value=2
 min_views = st.sidebar.number_input("Min Views", min_value=100, max_value=500000, value=5000, step=500)
 max_results_per_kw = st.sidebar.slider("Videos per Keyword", min_value=5, max_value=25, value=15)
 
-# Long-form only (4-20 min) to match 5-15 min competitor videos & skip Shorts
 duration_filter = st.sidebar.selectbox(
     "Video Length",
     options=["medium", "long", "any"],
@@ -39,28 +39,53 @@ duration_filter = st.sidebar.selectbox(
     }[x]
 )
 
-# Exact niche keywords (editable right inside the app)
+st.sidebar.subheader("USA Audience Filter")
+exclude_non_us = st.sidebar.checkbox("Exclude Non-US Cars & Languages", value=True)
+strict_us_channel = st.sidebar.checkbox(
+    "Strict: Shudhu US Channel (Country = US)",
+    value=False,
+    help="ON korle shudhu jegulo channel location US deoa ache seguloi asbe."
+)
+
+# Non-US brands/models/regions to filter out when exclude_non_us is ON
+NON_US_WORDS = [
+    "fortuner", "innova", "scorpio", "thar", "xuv", "bolero", "mahindra",
+    "tata", "maruti", "suzuki", "creta", "seltos india", "swift", "alto",
+    "baleno", "ertiga", "byd", "india", "indian", "hindi", "urdu", "tamil",
+    "telugu", "bangla", "bengali", "malayalam", "pakistan", "bangladesh",
+    "lakh", "crore", "rs ", "inr", "philippines", "indonesia", "malaysia",
+    "australian", "uk only", "datang"
+]
+
+# USA-focused keywords (editable right inside the app)
 default_keywords = "\n".join([
-    "2027 luxury SUV revealed",
-    "2027 SUV changed the game",
-    "2027 SUV first look",
-    "2027 monster pickup truck",
-    "2027 pickup truck revealed",
-    "2028 SUV revealed",
-    "2027 Maybach SUV pickup",
-    "2027 Toyota Land Cruiser revealed",
-    "2027 Lexus SUV luxury",
-    "2027 Ford Expedition F-450"
+    "2027 Ford F-150 F-450 revealed",
+    "2027 Chevy Suburban Tahoe",
+    "2027 GMC Sierra Yukon Denali",
+    "2027 Ram 2500 Power Wagon",
+    "2027 Cadillac Escalade Lincoln Navigator",
+    "2027 Toyota Tundra 4Runner Sequoia",
+    "2027 Lexus GX LX RX luxury SUV",
+    "2027 Jeep Grand Cherokee Gladiator",
+    "2027 luxury SUV revealed USA",
+    "2028 American pickup truck revealed"
 ])
 
 keywords_text = st.text_area(
-    "Keywords (proti line-e ekta kore — jekono notun model ekhanei add korte parben):",
+    "Keywords (proti line-e ekta kore — jekono notun US model ekhanei add korte parben):",
     value=default_keywords,
-    height=200
+    height=210
 )
 keywords = [k.strip() for k in keywords_text.splitlines() if k.strip()]
 
-def fetch_viral_topics(key, kw_list, days_back, sub_limit, view_floor, per_kw, vid_duration):
+def is_non_us_title(title):
+    t = title.lower()
+    # Non-ASCII script check (filters out Hindi/Arabic/Cyrillic/etc. titles)
+    if re.search(r"[\u0900-\u0DFF\u0600-\u06FF\u4E00-\u9FFF]", title):
+        return True
+    return any(word in t for word in NON_US_WORDS)
+
+def fetch_viral_topics(key, kw_list, days_back, sub_limit, view_floor, per_kw, vid_duration, drop_non_us, only_us_ch):
     published_after = (datetime.now(timezone.utc) - timedelta(days=days_back)).isoformat().replace("+00:00", "Z")
     seen_videos = set()
     results = []
@@ -106,29 +131,39 @@ def fetch_viral_topics(key, kw_list, days_back, sub_limit, view_floor, per_kw, v
 
         ch_res = requests.get(
             "https://www.googleapis.com/youtube/v3/channels",
-            params={"part": "statistics", "id": ",".join(channel_ids), "key": key},
+            params={"part": "snippet,statistics", "id": ",".join(channel_ids), "key": key},
             timeout=15
         ).json()
 
-        sub_map = {}
+        ch_map = {}
         for ch in ch_res.get("items", []):
             stats = ch.get("statistics", {})
-            sub_map[ch["id"]] = None if stats.get("hiddenSubscriberCount") else int(stats.get("subscriberCount", 0))
+            snip = ch.get("snippet", {})
+            subs = None if stats.get("hiddenSubscriberCount") else int(stats.get("subscriberCount", 0))
+            country = snip.get("country", "Unknown")
+            ch_map[ch["id"]] = (subs, country)
 
         for v in vid_res.get("items", []):
+            title = v["snippet"]["title"]
+            if drop_non_us and is_non_us_title(title):
+                continue
+
             ch_id = v["snippet"]["channelId"]
-            subs = sub_map.get(ch_id)
+            subs, country = ch_map.get(ch_id, (None, "Unknown"))
             if subs is None:
                 continue
-            views = int(v["statistics"].get("viewCount", 0))
+            if only_us_ch and country != "US":
+                continue
 
+            views = int(v["statistics"].get("viewCount", 0))
             if subs <= sub_limit and views >= view_floor:
                 score = round(views / max(subs, 1), 2)
                 results.append({
                     "Outlier Score": score,
                     "Views": views,
                     "Subscribers": subs,
-                    "Title": v["snippet"]["title"],
+                    "Country": country,
+                    "Title": title,
                     "Channel": v["snippet"]["channelTitle"],
                     "Keyword": kw,
                     "Published": v["snippet"]["publishedAt"][:10],
@@ -145,12 +180,15 @@ if st.button("Fetch Viral Topics", type="primary"):
     elif not keywords:
         st.warning("Kompokkhe ekta keyword likhun.")
     else:
-        with st.spinner("2027/2028 luxury & concept SUV/truck outlier video khoja hochche..."):
-            df = fetch_viral_topics(api_key, keywords, days, max_subs, min_views, max_results_per_kw, duration_filter)
+        with st.spinner("USA 2027/2028 SUV & truck outlier video khoja hochche..."):
+            df = fetch_viral_topics(
+                api_key, keywords, days, max_subs, min_views,
+                max_results_per_kw, duration_filter, exclude_non_us, strict_us_channel
+            )
             if df.empty:
-                st.warning("Ei filter-e kono video paoa jayni. Days baran (14-30), Max Subscribers baran, ba Min Views koman.")
+                st.warning("Ei filter-e kono video paoa jayni. Days baran (14-30), Max Subscribers baran, ba Strict US Channel OFF kore dekhun.")
             else:
-                st.success(f"Mote {len(df)} ta viral topic paoa geche!")
+                st.success(f"Mote {len(df)} ta USA-focused viral topic paoa geche!")
                 st.dataframe(
                     df,
                     use_container_width=True,
@@ -162,6 +200,6 @@ if st.button("Fetch Viral Topics", type="primary"):
                 st.download_button(
                     "Download CSV (Excel check-er jonno)",
                     data=csv,
-                    file_name="wrench_motor_outliers.csv",
+                    file_name="wrench_motor_usa_outliers.csv",
                     mime="text/csv"
                 )
